@@ -46,6 +46,17 @@ Railway에서는 `Dockerfile`로 HTTP 앱을 실행하고 Neo4j AuraDB에 TLS로
 | `graph_get_column_impact` | 물리 컬럼 변경 영향 후보 |
 | `graph_list_join_rules` | 선언된 조인 규칙과 상태 |
 | `graph_find_join_path` | 데이터셋 사이의 승인된 최단 조인 경로. 없으면 승인 전 연결로 가는 경로도 함께 알려 준다. 안내용이다 |
+| `graph_get_table_lineage` | 물리 테이블의 상류(만드는 데 쓴 표)와 하류(이 표로 만든 표). dbt 계보(`BUILT_FROM`)를 깊이 1~8로 따라간다 |
+
+`graph_get_column_impact`는 `BUILT_FROM`도 따라갑니다. Bronze 컬럼을 넣으면 그 컬럼으로 만든 Silver 컬럼의 지표까지 찾고, 그런 항목에 `through`(거쳐 간 컬럼)를 붙입니다. 창고에서 사라진 컬럼이면 `column.removed_at`이 붙습니다. `BUILT_FROM`이 없는 그래프에서는 응답이 예전과 같습니다.
+
+LLM이 아닌 클라이언트(Data Mates)는 같은 조회를 `POST /read/{이름}`으로 부릅니다. `/mcp`와 같은 토큰·Host 허용 목록을 거칩니다. 본문은 인자 이름을 키로 한 JSON입니다.
+
+| 경로 | 같은 조회 |
+|---|---|
+| `POST /read/column-impact` | `graph_get_column_impact` |
+| `POST /read/table-lineage` | `graph_get_table_lineage` |
+| `POST /read/definition-columns` | 활성 정의가 읽는 물리 컬럼 전부와 그 위의 필드·지표. 창고와 견주어 어긋남을 찾는 데 쓴다(MCP 도구는 아니다) |
 
 정의 검색은 기본으로 후보 1건을 반환합니다. 후보가 충분하지 않고 `has_more`가 참이면 `limit`(최대 50)을 높여 다시 조회합니다. 성공한 도구 호출의 JSON은 `structuredContent`에서 읽습니다. 오류 메시지는 `content`에 들어갑니다.
 
@@ -66,6 +77,11 @@ GitHub Actions의 이미지 게시는 `uv sync --frozen`과 이 단위 테스트
 로컬 그래프 통합 테스트는 `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`를 설정한 뒤 `GRAPH_INTEGRATION_TEST=1`을 추가하면 실행됩니다.
 
 ## 변경 사항
+
+### 0.5.0
+
+- `graph_get_table_lineage`를 추가했습니다. `graph_get_column_impact`가 `BUILT_FROM`을 따라갑니다. 이 관계는 semantic-definitions의 게시기에 `--lineage`를 주어 게시해야 생깁니다.
+- `POST /read/column-impact`, `/read/table-lineage`, `/read/definition-columns`를 추가했습니다.
 
 ### 0.4.0 (깨지는 변경)
 

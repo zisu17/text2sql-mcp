@@ -30,6 +30,8 @@ DEFINITION_LIMIT = 1024 * 1024  # a scoped definition is read by t2s, never by a
 INDEX_VERSIONS = 8  # ponytail: oldest-first eviction, an LRU if many models are served at once
 # Same as the text2sql plugin's engine.MAX_HOPS: t2s only follows join paths this long. Keep the two in sync.
 MAX_HOPS = 4
+# Physical BUILT_FROM chains (Bronze -> Silver -> Gold, a few marts deep). Also the table lineage depth cap.
+MAX_BUILD_DEPTH = 8
 _REF = re.compile(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b")
 # Tables a SQL-source dataset reads. t2s only accepts one flat SELECT over FROM/JOIN table names there.
 _QUERY_TABLE = re.compile(r"\b(?:FROM|JOIN)\s+([A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*){0,2})", re.I)
@@ -492,32 +494,101 @@ class GraphRepository:
             scope = self._scope(tx, model)
             p = {**scope, "source_id": source_id, "catalog": catalog,
                  "schema": schema, "table": table, "column": column}
-            _one(_rows(tx, """
+            found = _one(_rows(tx, """
                 MATCH (c:Column {tenant:$tenant,source_id:$source_id,catalog:$catalog,
                                  schema:$schema,table:$table,name:$column})
-                RETURN c.name AS name
+                RETURN c.name AS name, toString(c.removed_at) AS removed_at
             """, **p), "column")
-            rows = _rows(tx, """
-                MATCH (m:Metric {tenant:$tenant,model:$model,version:$version})
-                      -[r:DERIVED_FROM]->(f:Field {tenant:$tenant,model:$model,version:$version})
-                      -[:DERIVED_FROM]->(c:Column {tenant:$tenant,source_id:$source_id,
-                          catalog:$catalog,schema:$schema,table:$table,name:$column})
-                RETURN m.dataset AS dataset, m.ref AS metric, m.status AS status,
-                       f.ref AS field, r.roles AS roles, r.role AS role
-                ORDER BY dataset,metric,field
+            # A field reads the column itself or, through BUILT_FROM, a column built from it: a Bronze
+            # column reaches the metrics of the Silver column dbt makes from it. Without BUILT_FROM edges
+            # only the zero-length path matches, so older graphs answer exactly as before.
+            rows = _rows(tx, f"""
+                MATCH (target:Column {{tenant:$tenant,source_id:$source_id,catalog:$catalog,
+                                       schema:$schema,table:$table,name:$column}})
+                MATCH (m:Metric {{tenant:$tenant,model:$model,version:$version}})
+                      -[r:DERIVED_FROM]->(f:Field {{tenant:$tenant,model:$model,version:$version}})
+                      -[:DERIVED_FROM]->(c:Column {{tenant:$tenant}})-[:BUILT_FROM*0..{MAX_BUILD_DEPTH}]->(target)
+                RETURN DISTINCT m.dataset AS dataset, m.ref AS metric, m.status AS status,
+                       f.ref AS field, r.roles AS roles, r.role AS role,
+                       CASE WHEN c = target THEN null ELSE c.source_id END AS source_id,
+                       c.catalog AS catalog, c.schema AS schema, c.table AS table, c.name AS through
+                ORDER BY dataset,metric,field,through
             """, **p)
             impacts = []
             for row in rows:
                 roles = _roles(row)
                 # A field that is both a value and a join key changes the value and the row set.
-                impacts.append({"dataset": row["dataset"], "metric": row["metric"],
-                                "status": row["status"], "field": row["field"], "roles": roles,
-                                "impact": "value" if any(r != "join" for r in roles) else "row_set_candidate",
-                                "row_set_candidate": "join" in roles})
-            return {**self._metadata(scope),
-                    "column": {k: p[k] for k in ("source_id", "catalog", "schema", "table", "column")},
-                    "impacts": impacts}
+                item = {"dataset": row["dataset"], "metric": row["metric"],
+                        "status": row["status"], "field": row["field"], "roles": roles,
+                        "impact": "value" if any(r != "join" for r in roles) else "row_set_candidate",
+                        "row_set_candidate": "join" in roles}
+                if row.get("source_id") is not None:  # reached through a column built from this one
+                    item["through"] = column_key({**row, "column": row["through"]})
+                impacts.append(item)
+            target = {k: p[k] for k in ("source_id", "catalog", "schema", "table", "column")}
+            if found.get("removed_at"):  # the warehouse dropped it; the graph keeps it for impact questions
+                target["removed_at"] = found["removed_at"]
+            return {**self._metadata(scope), "column": target, "impacts": impacts}
         return self._read(work)
+
+    def get_table_lineage(self, source_id: str, catalog: str, schema: str, table: str,
+                          depth: int = 3, model: str | None = None) -> dict:
+        """Tables this table is built from (upstream) and built into (downstream), BUILT_FROM hops away."""
+        if not isinstance(depth, int) or not 1 <= depth <= MAX_BUILD_DEPTH:
+            raise GraphError("INVALID_INPUT", f"depth must be an integer from 1 to {MAX_BUILD_DEPTH}")
+
+        def work(tx: Any) -> dict:
+            scope = self._scope(tx, model)
+            p = {"tenant": scope["tenant"], "source_id": source_id, "catalog": catalog,
+                 "schema": schema, "table": table}
+            _one(_rows(tx, """
+                MATCH (t:Table {tenant:$tenant,source_id:$source_id,catalog:$catalog,schema:$schema,name:$table})
+                RETURN t.name AS name
+            """, **p), "table")
+            out = {}
+            # depth is a validated integer: Cypher takes no parameter in a variable-length bound.
+            for side, pattern in (("upstream", f"(t)-[:BUILT_FROM*1..{depth}]->(o:Table)"),
+                                  ("downstream", f"(o:Table)-[:BUILT_FROM*1..{depth}]->(t)")):
+                out[side] = [{"source_id": row["source_id"], "catalog": row["catalog"], "schema": row["schema"],
+                              "table": row["table"], "depth": row["depth"], "dbt_name": row["dbt_name"]}
+                             for row in _rows(tx, f"""
+                    MATCH (t:Table {{tenant:$tenant,source_id:$source_id,catalog:$catalog,
+                                     schema:$schema,name:$table}})
+                    MATCH path = {pattern}
+                    RETURN o.source_id AS source_id, o.catalog AS catalog, o.schema AS schema,
+                           o.name AS table, o.dbt_name AS dbt_name, min(length(path)) AS depth
+                    ORDER BY depth, schema, table
+                """, **p)]
+            return {**self._metadata(scope), "table": {k: p[k] for k in
+                                                       ("source_id", "catalog", "schema", "table")}, **out}
+        return self._read(work)
+
+    def get_definition_columns(self, model: str | None = None) -> dict:
+        """Every physical column the active definition reads, with the fields and metrics on it.
+
+        For clients that check the warehouse against the definition (Data Mates after a pipeline run):
+        a column listed here but absent from the warehouse breaks the fields and metrics listed with it.
+        """
+        def work(tx: Any) -> dict:
+            scope = self._scope(tx, model)
+            rows = _rows(tx, """
+                MATCH (f:Field {tenant:$tenant,model:$model,version:$version})-[:DERIVED_FROM]->(c:Column {tenant:$tenant})
+                OPTIONAL MATCH (m:Metric {tenant:$tenant,model:$model,version:$version})-[:DERIVED_FROM]->(f)
+                RETURN c.source_id AS source_id, c.catalog AS catalog, c.schema AS schema, c.table AS table,
+                       c.name AS column, toString(c.removed_at) AS removed_at, collect(DISTINCT f.ref) AS fields,
+                       collect(DISTINCT CASE WHEN m IS NULL THEN null
+                                             ELSE {dataset:m.dataset, metric:m.ref, status:m.status} END) AS metrics
+                ORDER BY schema, table, column
+            """, **scope)
+            columns = []
+            for row in rows:
+                item = {**column_key(row), "fields": sorted(row["fields"]),
+                        "metrics": sorted(row["metrics"], key=lambda x: (x["dataset"] or "", x["metric"]))}
+                if row["removed_at"]:
+                    item["removed_at"] = row["removed_at"]
+                columns.append(item)
+            return {**self._metadata(scope), "columns": columns}
+        return self._read(work, limit=DEFINITION_LIMIT)
 
     def list_join_rules(self, dataset: str | None = None,
                         model: str | None = None) -> dict:
