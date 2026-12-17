@@ -75,9 +75,24 @@ def graph_get_metric_lineage(dataset: str, metric: str,
 @mcp.tool(structured_output=True)
 def graph_get_column_impact(source_id: str, catalog: str, schema: str,
                             table: str, column: str, model: str | None = None) -> GraphToolResult:
-    """Find metrics affected by a fully qualified physical column."""
+    """Find metrics affected by a fully qualified physical column.
+
+    Follows BUILT_FROM: a source (e.g. Bronze) column also reaches the metrics of the columns built from
+    it, each marked with `through`. A column the warehouse dropped carries `removed_at`.
+    """
     return _call(repository().get_column_impact, source_id=source_id, catalog=catalog,
                  schema=schema, table=table, column=column, model=model)
+
+
+@mcp.tool(structured_output=True)
+def graph_get_table_lineage(source_id: str, catalog: str, schema: str, table: str,
+                            depth: int = 3, model: str | None = None) -> GraphToolResult:
+    """List the tables a physical table is built from (upstream) and built into (downstream).
+
+    Follows dbt's BUILT_FROM edges up to `depth` hops (1-8); each table reports its nearest `depth`.
+    """
+    return _call(repository().get_table_lineage, source_id=source_id, catalog=catalog,
+                 schema=schema, table=table, depth=depth, model=model)
 
 
 @mcp.tool(structured_output=True)
